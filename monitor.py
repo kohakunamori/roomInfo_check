@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import os
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import getInfo
 from emailSend import send_email
@@ -27,12 +31,92 @@ class MonitorService:
         self.history = HistoryStore(history_db)
         self._lock = threading.Lock()
         self._last_session_alert_ts = 0.0
+        self._session_failure_started_ts: float | None = None
+        self._session_failure_state_path = self.history.db_path.with_name(
+            "session_failure_state.json"
+        )
+        self._load_session_failure_state()
         self.last_status = {
             "ok": None,
             "message": "not_run",
             "at": None,
             "latest": None,
         }
+
+    def _load_session_failure_state(self) -> None:
+        """Restore the failure window so a container restart cannot reset it."""
+        try:
+            state = json.loads(
+                self._session_failure_state_path.read_text(encoding="utf-8")
+            )
+        except (OSError, TypeError, ValueError):
+            return
+
+        started = state.get("failure_started_at") if isinstance(state, dict) else None
+        alerted = state.get("last_alert_at") if isinstance(state, dict) else None
+        if (
+            isinstance(started, (int, float))
+            and not isinstance(started, bool)
+            and started > 0
+        ):
+            self._session_failure_started_ts = float(started)
+        if (
+            isinstance(alerted, (int, float))
+            and not isinstance(alerted, bool)
+            and alerted > 0
+        ):
+            self._last_session_alert_ts = float(alerted)
+
+    def _write_session_failure_state(self) -> None:
+        """Persist only non-sensitive retry timestamps in the data volume."""
+        path = self._session_failure_state_path
+        payload = {
+            "failure_started_at": self._session_failure_started_ts,
+            "last_alert_at": self._last_session_alert_ts or None,
+        }
+        temporary: Path | None = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=path.parent,
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                temporary = Path(handle.name)
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, path)
+        except OSError as exc:
+            # Retry-state persistence must never make a balance query fail.
+            print(f"[{datetime.now()}] 会话重试状态保存失败: {exc}")
+        finally:
+            if temporary is not None and temporary.exists():
+                try:
+                    temporary.unlink()
+                except OSError:
+                    pass
+
+    def _mark_session_failure(self, now: float) -> float:
+        if self._session_failure_started_ts is None:
+            self._session_failure_started_ts = now
+            self._write_session_failure_state()
+        return max(0.0, now - self._session_failure_started_ts)
+
+    def _clear_session_failure(self) -> None:
+        if (
+            self._session_failure_started_ts is None
+            and self._last_session_alert_ts == 0.0
+        ):
+            return
+        self._session_failure_started_ts = None
+        self._last_session_alert_ts = 0.0
+        self._write_session_failure_state()
 
     def session_valid(self) -> bool:
         try:
@@ -104,10 +188,19 @@ class MonitorService:
         return bool(ok)
 
     def _notify_session_invalid(self, reason: str) -> None:
-        """Email subscribers when portal session is invalid (rate-limited)."""
+        """Email only after the configured continuous-failure grace period."""
         cooldown_h = settings_store.session_cooldown_hours()
         cooldown_s = max(0.0, float(cooldown_h)) * 3600.0
         now = time.time()
+        failure_elapsed_s = self._mark_session_failure(now)
+        if cooldown_s > 0 and failure_elapsed_s < cooldown_s:
+            msg = (
+                f"会话失效，持续重试中（已失败 {failure_elapsed_s / 3600:.1f}h，"
+                f"{cooldown_h}h 后才发送邮件）: {reason}"
+            )
+            print(f"[{datetime.now()}] {msg}")
+            self.history.add_event("session_invalid", note=msg)
+            return
         if cooldown_s > 0 and (now - self._last_session_alert_ts) < cooldown_s:
             msg = f"会话失效，邮件冷却中（{cooldown_h}h）: {reason}"
             print(f"[{datetime.now()}] {msg}")
@@ -149,6 +242,7 @@ class MonitorService:
             any_ok = any_ok or bool(ok)
 
         self._last_session_alert_ts = now
+        self._write_session_failure_state()
         self.history.add_event(
             "session_invalid",
             note=(
@@ -299,6 +393,8 @@ class MonitorService:
             pass
 
         ok = bool(results) and not errors
+        if ok:
+            self._clear_session_failure()
         self.history.add_event(
             "query_done",
             note=(

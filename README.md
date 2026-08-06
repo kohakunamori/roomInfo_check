@@ -103,12 +103,13 @@ location /vnc/ {
 | `AUTH_NOVNC_URL` | （空） | 留空自动选择；仅跨域时才填 |
 | `CHECK_INTERVAL_MINUTES` | 60 | 查询间隔（网页可改） |
 | `LOW_BALANCE_THRESHOLD` | 20 | 低余额阈值（网页可改） |
+| `SESSION_ALERT_COOLDOWN_HOURS` | 12 | 会话失效连续失败宽限期；达到后才发送首次会话失效邮件 |
 
 完整变量见 [docs/configuration.md](docs/configuration.md)。
 
 ## 安全要点
 
-- `.env` 与 `data/`（会话 Cookie、SMTP 授权码）**不要提交 Git**
+- `.env` 与 `data/`（会话 Cookie、SMTP 授权码、运行时状态）**不要提交 Git**
 - 公网务必 HTTPS 反代 + 强 `WEB_AUTH_TOKEN`
 - 服务器主容器保持 `ONLINE_BROWSER_REFRESH=false`（compose 已强制）
 

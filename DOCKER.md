@@ -61,6 +61,7 @@ ROOMINFO_AUTH_IMAGE=roominfo-auth:latest \
 | `data.json` | `[{ "room_id", "email" }]` |
 | `data/.uestc_session.json` | 门户 Cookie（网页登录导出） |
 | `data/history.db` | SQLite 采样历史 |
+| `data/session_failure_state.json` | 连续会话失败/告警时间戳（不含敏感凭据） |
 | `data/settings.json` | 网页运行时设置（授权码不回显） |
 | `data/auth_status.json` | 刷凭据状态 |
 
