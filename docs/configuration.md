@@ -21,8 +21,10 @@
 | `smtp_server` / `smtp_port` / `smtp_use_ssl` | `SMTP_SERVER` / `SMTP_PORT` / `SMTP_USE_SSL` | SMTP 服务器 |
 | `smtp_auth_code` | `Authorization_code` | SMTP 授权码；保存后 API 永不回显明文，只返回"已配置" |
 | `low_balance_threshold` | `LOW_BALANCE_THRESHOLD` | 告警阈值（元） |
+| `predictive_alert_days` | `PREDICTIVE_ALERT_DAYS` | 趋势预警提前量（天）；0 关闭，默认 3 |
+| `predictive_alert_cooldown_hours` | `PREDICTIVE_ALERT_COOLDOWN_HOURS` | 趋势预警邮件冷却（小时），默认 24 |
 | `check_interval_minutes` | `CHECK_INTERVAL_MINUTES` | 检查间隔（分钟，最小 1），保存后**热生效** |
-| `session_alert_cooldown_hours` | `SESSION_ALERT_COOLDOWN_HOURS` | 会话失效邮件冷却（小时）；仅 API 可改，抽屉未暴露 |
+| `session_alert_cooldown_hours` | `SESSION_ALERT_COOLDOWN_HOURS` | 会话连续失败 grace + 后续邮件冷却（小时）；仅 API 可改，抽屉未暴露 |
 | `recipients` | —（收件人在 `data.json`） | 收件人列表，逗号/换行分隔；保存时同步写回 `data.json` |
 | `room_id` | — | 房间 ID；`settings.json` 优先于 `data.json` 首项 |
 
@@ -55,7 +57,9 @@
 | `DATA_FILE` | `data.json` | 订阅列表路径（房间 ID + 收件人）；compose 覆盖为 `./data.json` |
 | `CHECK_INTERVAL_MINUTES` | `60` | 定时查询间隔（分钟，最小 1） |
 | `LOW_BALANCE_THRESHOLD` | `20.0` | 余额 ≤ 该值（元）时发告警邮件 |
-| `SESSION_ALERT_COOLDOWN_HOURS` | `12.0` | 会话失效通知邮件的最小间隔（小时），防轰炸 |
+| `PREDICTIVE_ALERT_DAYS` | `3.0` | 余额仍高于阈值，但预计在该天数内跌到阈值时提前告警；0 关闭 |
+| `PREDICTIVE_ALERT_COOLDOWN_HOURS` | `24.0` | 趋势预警邮件最小间隔，避免每次采样重复提醒 |
+| `SESSION_ALERT_COOLDOWN_HOURS` | `12.0` | 会话连续失败达到该时长后才首次通知，之后也至少间隔该时长；状态持久化到 data 目录 |
 
 ### 历史 / Web
 

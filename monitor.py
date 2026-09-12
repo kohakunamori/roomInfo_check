@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import json
+import os
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import getInfo
+from analytics import forecast_availability, predictive_alert_due
 from emailSend import send_email
 from env import (
     auth_novnc_url,
@@ -27,12 +32,91 @@ class MonitorService:
         self.history = HistoryStore(history_db)
         self._lock = threading.Lock()
         self._last_session_alert_ts = 0.0
+        self._session_failure_started_ts: float | None = None
+        self._session_failure_state_path = self.history.db_path.with_name(
+            "session_failure_state.json"
+        )
+        self._load_session_failure_state()
         self.last_status = {
             "ok": None,
             "message": "not_run",
             "at": None,
             "latest": None,
         }
+
+    def _load_session_failure_state(self) -> None:
+        """Restore the failure window so a container restart cannot reset it."""
+        try:
+            state = json.loads(
+                self._session_failure_state_path.read_text(encoding="utf-8")
+            )
+        except (OSError, TypeError, ValueError):
+            return
+
+        started = state.get("failure_started_at") if isinstance(state, dict) else None
+        alerted = state.get("last_alert_at") if isinstance(state, dict) else None
+        if (
+            isinstance(started, (int, float))
+            and not isinstance(started, bool)
+            and started > 0
+        ):
+            self._session_failure_started_ts = float(started)
+        if (
+            isinstance(alerted, (int, float))
+            and not isinstance(alerted, bool)
+            and alerted > 0
+        ):
+            self._last_session_alert_ts = float(alerted)
+
+    def _write_session_failure_state(self) -> None:
+        """Persist only non-sensitive retry timestamps in the data volume."""
+        path = self._session_failure_state_path
+        payload = {
+            "failure_started_at": self._session_failure_started_ts,
+            "last_alert_at": self._last_session_alert_ts or None,
+        }
+        temporary: Path | None = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=path.parent,
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                temporary = Path(handle.name)
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, path)
+        except OSError as exc:
+            print(f"[{datetime.now()}] 会话重试状态保存失败: {exc}")
+        finally:
+            if temporary is not None and temporary.exists():
+                try:
+                    temporary.unlink()
+                except OSError:
+                    pass
+
+    def _mark_session_failure(self, now: float) -> float:
+        if self._session_failure_started_ts is None:
+            self._session_failure_started_ts = now
+            self._write_session_failure_state()
+        return max(0.0, now - self._session_failure_started_ts)
+
+    def _clear_session_failure(self) -> None:
+        if (
+            self._session_failure_started_ts is None
+            and self._last_session_alert_ts == 0.0
+        ):
+            return
+        self._session_failure_started_ts = None
+        self._last_session_alert_ts = 0.0
+        self._write_session_failure_state()
 
     def session_valid(self) -> bool:
         try:
@@ -104,10 +188,19 @@ class MonitorService:
         return bool(ok)
 
     def _notify_session_invalid(self, reason: str) -> None:
-        """Email subscribers when portal session is invalid (rate-limited)."""
+        """Email only after the configured continuous-failure grace period."""
         cooldown_h = settings_store.session_cooldown_hours()
         cooldown_s = max(0.0, float(cooldown_h)) * 3600.0
         now = time.time()
+        failure_elapsed_s = self._mark_session_failure(now)
+        if cooldown_s > 0 and failure_elapsed_s < cooldown_s:
+            msg = (
+                f"会话失效，持续重试中（已失败 {failure_elapsed_s / 3600:.1f}h，"
+                f"{cooldown_h}h 后才发送邮件）: {reason}"
+            )
+            print(f"[{datetime.now()}] {msg}")
+            self.history.add_event("session_invalid", note=msg)
+            return
         if cooldown_s > 0 and (now - self._last_session_alert_ts) < cooldown_s:
             msg = f"会话失效，邮件冷却中（{cooldown_h}h）: {reason}"
             print(f"[{datetime.now()}] {msg}")
@@ -149,6 +242,7 @@ class MonitorService:
             any_ok = any_ok or bool(ok)
 
         self._last_session_alert_ts = now
+        self._write_session_failure_state()
         self.history.add_event(
             "session_invalid",
             note=(
@@ -166,6 +260,18 @@ class MonitorService:
     def _query_once_unlocked(self, *, source="monitor", notify=True) -> dict:
         at = datetime.now().isoformat(timespec="seconds")
         thr = settings_store.threshold()
+        predictive_lead_days = settings_store.predictive_days()
+        predictive_cooldown_h = settings_store.predictive_cooldown_hours()
+        predictive_allowed = (
+            predictive_lead_days > 0
+            and self.history.recent_event(
+                "predictive_alert",
+                hours=predictive_cooldown_h,
+            )
+            is None
+        )
+        predictive_attempts: list[str] = []
+        predictive_summary: dict | None = None
         self.history.add_event("query_start", note=f"source={source}")
 
         try:
@@ -250,6 +356,65 @@ class MonitorService:
                             note=f"低余额触发 → {email}; ≤{thr}",
                         )
                     else:
+                        if (
+                            predictive_allowed
+                            and remaining is not None
+                            and remaining > thr
+                            and predictive_lead_days > 0
+                        ):
+                            recent_rows = self.history.history(
+                                hours=24 * 45,
+                                limit=20000,
+                            )
+                            balance_forecast = forecast_availability(
+                                recent_rows,
+                                key="amount",
+                                target_value=thr,
+                            )
+                            if predictive_alert_due(
+                                balance_forecast,
+                                lead_days=predictive_lead_days,
+                            ):
+                                days_left = float(balance_forecast["days_left"])
+                                confidence = balance_forecast.get("confidence") or "low"
+                                crossing = balance_forecast.get("depletion_ts") or "未知"
+                                low = balance_forecast.get("days_range", {}).get("low")
+                                high = balance_forecast.get("days_range", {}).get("high")
+                                range_text = ""
+                                if low is not None and high is not None:
+                                    range_text = (
+                                        f"（预测区间 {float(low):.1f}–"
+                                        f"{float(high):.1f} 天）"
+                                    )
+                                msg = (
+                                    f"寝室 {info.get('room_name')} 当前余额 "
+                                    f"{remaining:.2f} 元，尚高于 {thr:.2f} 元阈值，"
+                                    f"但按近期消费趋势预计约 {days_left:.1f} 天后"
+                                    f"降至阈值{range_text}。\n"
+                                    f"预测阈值到达时间: {crossing}\n"
+                                    f"预测置信度: {confidence}\n"
+                                    f"当前日均花费: "
+                                    f"{float(balance_forecast.get('rate_per_day') or 0):.2f} 元/天\n"
+                                    "建议提前充值，避免余额告警后再处理。"
+                                )
+                                self._send_and_log(
+                                    to_addr=email,
+                                    subject=f"电费趋势预警 {info.get('room_name')}",
+                                    content=msg,
+                                    event_type="predictive_alert",
+                                    extra_note=(
+                                        f"balance={remaining}; threshold={thr}; "
+                                        f"days={days_left:.2f}; confidence={confidence}"
+                                    ),
+                                )
+                                predictive_attempts.append(email)
+                                predictive_summary = {
+                                    "balance": remaining,
+                                    "threshold": thr,
+                                    "days_left": days_left,
+                                    "confidence": confidence,
+                                    "crossing": crossing,
+                                }
                         self.history.add_event(
                             "check_ok",
                             amount_to=remaining if remaining is not None else None,
@@ -293,12 +458,28 @@ class MonitorService:
                 ):
                     self._notify_session_invalid(err)
 
+        if predictive_attempts and predictive_summary:
+            self.history.add_event(
+                "predictive_alert",
+                amount_to=predictive_summary["balance"],
+                note=(
+                    f"预测低余额 → {len(predictive_attempts)} 人; "
+                    f"当前 {predictive_summary['balance']:.2f}; "
+                    f"阈值 {predictive_summary['threshold']:.2f}; "
+                    f"约 {predictive_summary['days_left']:.1f} 天; "
+                    f"confidence={predictive_summary['confidence']}; "
+                    f"crossing={predictive_summary['crossing']}"
+                ),
+            )
+
         try:
             self.history.prune(retain_days=history_retain_days)
         except Exception:
             pass
 
         ok = bool(results) and not errors
+        if ok:
+            self._clear_session_failure()
         self.history.add_event(
             "query_done",
             note=(

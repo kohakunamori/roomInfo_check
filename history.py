@@ -194,6 +194,31 @@ class HistoryStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def latest_event(self, event_type: str) -> dict | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM events WHERE type=? ORDER BY ts DESC, id DESC LIMIT 1",
+                (str(event_type),),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def recent_event(self, event_type: str, *, hours: float) -> dict | None:
+        if float(hours) <= 0:
+            return None
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(hours=float(hours))
+        ).replace(microsecond=0).isoformat()
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM events
+                WHERE type=? AND ts >= ?
+                ORDER BY ts DESC, id DESC LIMIT 1
+                """,
+                (str(event_type), cutoff),
+            ).fetchone()
+        return dict(row) if row else None
+
     def prune(self, *, retain_days: int = 90) -> int:
         if retain_days <= 0:
             return 0

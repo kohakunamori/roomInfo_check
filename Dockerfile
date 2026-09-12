@@ -21,7 +21,7 @@ COPY requirements-server.txt /app/requirements-server.txt
 RUN pip install --upgrade pip \
     && pip install -r /app/requirements-server.txt
 
-COPY main.py index.py webapp.py monitor.py history.py auth_control.py \
+COPY main.py index.py webapp.py monitor.py history.py analytics.py auth_control.py \
      settings_store.py getInfo.py env.py emailSend.py encrypt.js data.json \
      /app/
 COPY templates /app/templates
@@ -73,7 +73,7 @@ RUN pip install --upgrade pip \
     && playwright install-deps chromium \
     && playwright install chromium
 
-COPY main.py index.py webapp.py monitor.py history.py auth_control.py auth_worker.py \
+COPY main.py index.py webapp.py monitor.py history.py analytics.py auth_control.py auth_worker.py \
      settings_store.py browser_session.py bootstrap_browser.py refresh_credentials.py \
      getInfo.py env.py emailSend.py encrypt.js data.json \
      /app/

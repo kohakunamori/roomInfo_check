@@ -41,6 +41,10 @@ smtp_use_ssl = _as_bool(os.getenv("SMTP_USE_SSL"), True)
 data_file = os.getenv("DATA_FILE", "data.json")
 check_interval_minutes = _as_int(os.getenv("CHECK_INTERVAL_MINUTES"), 60)
 low_balance_threshold = _as_float(os.getenv("LOW_BALANCE_THRESHOLD"), 20.0)
+predictive_alert_days = _as_float(os.getenv("PREDICTIVE_ALERT_DAYS"), 3.0)
+predictive_alert_cooldown_hours = _as_float(
+    os.getenv("PREDICTIVE_ALERT_COOLDOWN_HOURS"), 24.0
+)
 # 会话失效邮件冷却（小时），避免每小时重复轰炸
 session_alert_cooldown_hours = _as_float(os.getenv("SESSION_ALERT_COOLDOWN_HOURS"), 12.0)
 
@@ -104,6 +108,7 @@ if __name__ == "__main__":
         f"data_file={data_file}, "
         f"check_interval_minutes={check_interval_minutes}, "
         f"low_balance_threshold={low_balance_threshold}, "
+        f"predictive_alert_days={predictive_alert_days}, "
         f"history_db={history_db}, web_port={web_port}, "
         f"web_auth_configured={bool(web_auth_token)}, "
         f"online_token={bool(online_token)}, online_cookie={bool(online_cookie)}, "

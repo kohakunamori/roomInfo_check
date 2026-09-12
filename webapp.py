@@ -20,6 +20,7 @@ from flask import (
     url_for,
 )
 
+from analytics import forecast_availability
 from auth_control import read_status as read_auth_status
 from auth_control import start_auth, stop_auth
 from env import (
@@ -165,6 +166,31 @@ def create_app() -> Flask:
         limit = request.args.get("limit", default=2000, type=int)
         rows = monitor.history.history(hours=hours, limit=limit)
         return jsonify({"success": True, "data": rows, "count": len(rows)})
+
+    @app.get("/api/analytics")
+    @require_auth
+    def api_analytics():
+        # Keep forecasting independent from the chart's currently selected range.
+        # A 45-day window is long enough to stabilize weekday/weekend variation
+        # while the recency weighting still reacts to recent behavior changes.
+        rows = monitor.history.history(hours=24 * 45, limit=20000)
+        threshold = settings_store.threshold()
+        predictive_days = settings_store.predictive_days()
+        return jsonify(
+            {
+                "success": True,
+                "data": {
+                    "forecast": forecast_availability(rows),
+                    "balance_forecast": forecast_availability(
+                        rows,
+                        key="amount",
+                        target_value=threshold,
+                    ),
+                    "threshold": threshold,
+                    "predictive_alert_days": predictive_days,
+                },
+            }
+        )
 
     @app.get("/api/events")
     @require_auth

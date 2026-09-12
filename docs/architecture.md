@@ -10,7 +10,7 @@
 ┌─ roominfo (runtime image) ──────────────────────────────┐
 │  webapp.py  Flask :8080                                 │
 │    ├─ Token 登录 / 仪表盘 / Chart.js                    │
-│    ├─ /api/status|latest|history|events|query           │
+│    ├─ /api/status|latest|history|analytics|events|query │
 │    └─ /api/auth/start|stop|status                       │
 │  monitor.py  schedule 线程                               │
 │    └─ getInfo.UESTCLogin → /site/bedroom                │
@@ -86,6 +86,7 @@ HistoryStore.add_sample  (+ 可选 recharge 事件)
 | `webapp.py` / `main.py` | Flask 仪表盘 + 调度线程入口 |
 | `monitor.py` | 查询、写历史、发邮件 |
 | `history.py` | SQLite samples / events |
+| `analytics.py` | 稳健日耗估计、充值/断采过滤、MAD 异常抑制、滚动回测/自动校准、阈值到达预测 |
 | `auth_control.py` | 刷凭据状态与 compose 启停（可选） |
 | `auth_worker.py` | auth 容器内有头登录 worker |
 | `getInfo.py` | 登录态、查询、session 持久化 |
@@ -101,6 +102,18 @@ HistoryStore.add_sample  (+ 可选 recharge 事件)
 - `WEB_AUTH_TOKEN` 非空：登录页或 `Authorization: Bearer <token>`  
 - 空 token：仅建议内网调试（仪表盘会提示）  
 - Compose 默认绑定 `127.0.0.1:3032`（dashboard）与 `127.0.0.1:3033`（noVNC）
+
+## 仪表盘分析
+
+- 图表支持综合双轴趋势、余额趋势、电量趋势、日用电、日花费五种模式。
+- 日用电 / 日花费按相邻有效采样的下降量累计；余额或电量上升视为充值 / 重置边界，不会抵消已发生的消耗。
+- `GET /api/analytics` 使用最近 45 天历史计算预测，因此切换图表的 24h / 7d / 30d / 全部不会改变预测窗口。
+- 预计可用天数使用按日聚合的消耗率：忽略超过 6 小时的断采区间，以 MAD 限制异常日影响，并在 `2/3/5/7/10/14` 天半衰期候选中做 walk-forward 下一日耗用回测；至少 3 个回测日后自动选 MAE 最低的近期权重。误差近似等价时优先 5 天先验，避免噪声过拟合。
+- API 同时返回回测 MAE/MAPE、选中的半衰期、置信度、预测区间与预计耗尽时间；余额预测以 `LOW_BALANCE_THRESHOLD` 为目标值，而不是错误地外推到 0 元。
+- 当有效历史不足时返回低置信度或不预测，避免用少量采样制造过度精确的结果。
+- 当余额仍高于静态阈值、余额预测为中/高置信度且预计在 `PREDICTIVE_ALERT_DAYS` 内跌到阈值时，监控提前发送趋势预警；`PREDICTIVE_ALERT_COOLDOWN_HOURS` 防止重复邮件。
+- 趋势图直接标注充值、低余额、趋势预警、查询失败、会话异常事件；高频失败事件会做短窗口折叠，避免标记淹没曲线。
+- 会话失效沿用 NAS 已验证的连续失败 grace：失败窗口与最近通知时间写入 `data/session_failure_state.json`，容器重启不会把 12 小时等待窗口清零。
 
 ## 限制与风险
 

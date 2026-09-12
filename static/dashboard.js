@@ -2,6 +2,12 @@
   const $ = (id) => document.getElementById(id);
   let hours = 168;
   let chart;
+  let chartMode = "combined";
+  let forecastData = null;
+  let balanceForecastData = null;
+  let predictiveAlertDays = 3;
+  let latestStatusSample = null;
+  let latestStatusThreshold = null;
   let lastAuthSnapshot = null;
   let lastNovnc = null;
 
@@ -189,6 +195,7 @@
       session_invalid: "会话失效",
       recharge: "充值",
       alert: "低余额",
+      predictive_alert: "趋势预警",
       email_sent: "邮件已发",
       email_failed: "邮件失败",
       email_test: "测试邮件",
@@ -220,7 +227,7 @@
       return "is-bad";
     if (t === "email_sent" || t === "email_test") return "is-email";
     if (t === "email_failed") return "is-bad";
-    if (t === "alert") return "is-alert";
+    if (t === "alert" || t === "predictive_alert") return "is-alert";
     if (t === "recharge" || t === "check_ok" || t === "query_done") return "is-ok";
     if (t.startsWith("settings")) return "is-settings";
     if (t.startsWith("query")) return "is-query";
@@ -233,7 +240,7 @@
     const t = String(type || "").toLowerCase();
     if (t === "novnc" || t === "auth" || t.startsWith("auth_") || t === "session_invalid") return "auth";
     if (t.startsWith("email")) return "email";
-    if (t === "alert" || t === "recharge" || t === "check_ok") return "alert";
+    if (t === "alert" || t === "predictive_alert" || t === "recharge" || t === "check_ok") return "alert";
     if (t.startsWith("settings")) return "settings";
     if (t.startsWith("query") || t === "startup_failed") return "query";
     return "";
@@ -752,10 +759,28 @@
   function setAlertPill(latest, threshold) {
     const pill = $("pill-alert");
     if (!pill) return;
-    const amount = Number(latest?.amount);
-    const th = Number(threshold);
-    const low = Number.isFinite(amount) && Number.isFinite(th) && amount <= th;
-    pill.classList.toggle("hidden", !low);
+    const amount = finiteValue(latest?.amount);
+    const th = finiteValue(threshold);
+    const low = amount != null && th != null && amount <= th;
+    const predictedDays = finiteValue(balanceForecastData?.days_left);
+    const confidence = String(balanceForecastData?.confidence || "").toLowerCase();
+    const predictive = (
+      !low &&
+      predictiveAlertDays > 0 &&
+      predictedDays != null &&
+      predictedDays > 0 &&
+      predictedDays <= predictiveAlertDays &&
+      (confidence === "medium" || confidence === "high")
+    );
+    pill.classList.toggle("hidden", !low && !predictive);
+    const text = $("pill-alert-text");
+    if (text) {
+      text.textContent = low
+        ? "低余额告警已触发"
+        : predictive
+          ? `预计 ${predictedDays.toFixed(1)} 天内低于阈值`
+          : "";
+    }
   }
 
   /** Sidebar 事件日志 badge: recent failures/alerts (last 24h). */
@@ -768,7 +793,7 @@
       const t = new Date(e.ts).getTime();
       if (!Number.isFinite(t) || t < dayAgo) return false;
       const ty = String(e.type || "").toLowerCase();
-      return eventStatus(ty) === "bad" || ty === "alert";
+      return eventStatus(ty) === "bad" || ty === "alert" || ty === "predictive_alert";
     }).length;
     badge.classList.toggle("hidden", count === 0);
     badge.textContent = count > 99 ? "99+" : String(count);
@@ -828,6 +853,8 @@
   async function refreshStatus() {
     const { data } = await api("/api/status");
     const latest = data.latest || {};
+    latestStatusSample = latest;
+    latestStatusThreshold = data.threshold;
     if ($("room-name")) $("room-name").textContent = latest.room_name || "—";
     if ($("amount")) $("amount").innerHTML = fmtKpi(latest.amount, "元");
     if ($("electricity")) $("electricity").innerHTML = fmtKpi(latest.electricity, "kWh");
@@ -888,6 +915,7 @@
   /** Build asymmetric axis bounds so dual series don't occupy the same vertical band. */
   function dualAxisRange(values, band = "mid") {
     const nums = (values || [])
+      .filter((v) => v !== null && v !== undefined && v !== "")
       .map((v) => Number(v))
       .filter((n) => Number.isFinite(n));
     if (!nums.length) return {};
@@ -918,44 +946,215 @@
     };
   }
 
-  /** Range deltas + daily burn rate for the derive strip below the chart. */
+  function finiteValue(value) {
+    if (value === null || value === undefined || value === "") return null;
+    const number = Number(value);
+    return Number.isFinite(number) ? number : null;
+  }
+
+  function eventAnnotationMeta(event) {
+    const type = String(event?.type || "").toLowerCase();
+    if (type === "recharge") {
+      const from = finiteValue(event?.amount_from);
+      const to = finiteValue(event?.amount_to);
+      const delta = from != null && to != null ? to - from : null;
+      return {
+        type,
+        label: delta != null && delta > 0 ? `充值 +${delta.toFixed(1)}` : "充值",
+        color: "#0f8a6b",
+      };
+    }
+    if (type === "alert") return { type, label: "低余额", color: "#c47a16" };
+    if (type === "predictive_alert") return { type, label: "趋势预警", color: "#6a41c2" };
+    if (type === "query_failed") return { type, label: "查询失败", color: "#b83b3b" };
+    if (type === "session_invalid") return { type, label: "会话异常", color: "#b83b3b" };
+    return null;
+  }
+
+  function chartEventAnnotations(data) {
+    if (!Array.isArray(data) || data.length < 2) return [];
+    const startMs = new Date(data[0].ts).getTime();
+    const endMs = new Date(data[data.length - 1].ts).getTime();
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return [];
+
+    const rows = (window.__roominfoEvents || [])
+      .map((event) => {
+        const meta = eventAnnotationMeta(event);
+        const tsMs = new Date(event?.ts).getTime();
+        return meta && Number.isFinite(tsMs) && tsMs >= startMs && tsMs <= endMs
+          ? { ...meta, tsMs }
+          : null;
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.tsMs - b.tsMs);
+
+    const collapsed = [];
+    for (const item of rows) {
+      const prev = collapsed[collapsed.length - 1];
+      const collapseError = item.type === "query_failed" || item.type === "session_invalid";
+      if (
+        collapseError &&
+        prev?.type === item.type &&
+        item.tsMs - prev.tsMs < 4 * 3600000
+      ) {
+        collapsed[collapsed.length - 1] = item;
+      } else {
+        collapsed.push(item);
+      }
+    }
+    return collapsed.slice(-18).map((item) => ({ ...item, startMs, endMs }));
+  }
+
+  const chartEventOverlayPlugin = {
+    id: "roominfoEventOverlay",
+    afterDatasetsDraw(chart, _args, options) {
+      const events = options?.events || [];
+      if (!events.length) return;
+      const { ctx, chartArea } = chart;
+      if (!chartArea) return;
+      const { left, right, top, bottom } = chartArea;
+
+      ctx.save();
+      ctx.font = '500 9px "Outfit", sans-serif';
+      ctx.textBaseline = "middle";
+      events.forEach((event, index) => {
+        const span = event.endMs - event.startMs;
+        if (!(span > 0)) return;
+        const ratio = Math.max(0, Math.min(1, (event.tsMs - event.startMs) / span));
+        const x = left + ratio * (right - left);
+
+        ctx.strokeStyle = event.color;
+        ctx.lineWidth = 1;
+        ctx.globalAlpha = 0.58;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(x, top + 16);
+        ctx.lineTo(x, bottom);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = event.color;
+        ctx.beginPath();
+        ctx.arc(x, top + 9, 3, 0, Math.PI * 2);
+        ctx.fill();
+
+        const label = event.label;
+        const width = Math.ceil(ctx.measureText(label).width) + 8;
+        const lane = index % 3;
+        const y = top + 3 + lane * 14;
+        const labelX = Math.max(left, Math.min(right - width, x + 4));
+        ctx.globalAlpha = 0.90;
+        ctx.fillStyle = "rgba(255,255,255,0.94)";
+        ctx.fillRect(labelX, y, width, 12);
+        ctx.globalAlpha = 1;
+        ctx.strokeStyle = event.color;
+        ctx.strokeRect(labelX, y, width, 12);
+        ctx.fillStyle = event.color;
+        ctx.fillText(label, labelX + 4, y + 6);
+      });
+      ctx.restore();
+    },
+  };
+
+  /** Sum trustworthy downward movement, ignoring recharge/reset jumps and long gaps. */
+  function observedConsumption(data, key, increaseTolerance = 0.02) {
+    let usage = 0;
+    let coverageHours = 0;
+    for (let i = 1; i < data.length; i += 1) {
+      const prev = data[i - 1];
+      const cur = data[i];
+      const a = finiteValue(prev[key]);
+      const b = finiteValue(cur[key]);
+      const dtHours = (new Date(cur.ts) - new Date(prev.ts)) / 3600000;
+      if (a == null || b == null || !(dtHours > 0) || dtHours > 6) continue;
+      const decline = a - b;
+      if (decline < -increaseTolerance) continue;
+      usage += Math.max(0, decline);
+      coverageHours += dtHours;
+    }
+    return { usage, coverageHours };
+  }
+
+  /** Aggregate observed downward movement into calendar-day bars. */
+  function dailyConsumptionSeries(data, key, increaseTolerance = 0.02) {
+    const days = new Map();
+    for (let i = 1; i < data.length; i += 1) {
+      const prev = data[i - 1];
+      const cur = data[i];
+      const a = finiteValue(prev[key]);
+      const b = finiteValue(cur[key]);
+      const curDate = new Date(cur.ts);
+      const dtHours = (curDate - new Date(prev.ts)) / 3600000;
+      if (a == null || b == null || !(dtHours > 0) || dtHours > 6) continue;
+      const decline = a - b;
+      if (decline < -increaseTolerance) continue;
+      const dayKey = [
+        curDate.getFullYear(),
+        String(curDate.getMonth() + 1).padStart(2, "0"),
+        String(curDate.getDate()).padStart(2, "0"),
+      ].join("-");
+      const entry = days.get(dayKey) || { date: dayKey, usage: 0, coverageHours: 0 };
+      entry.usage += Math.max(0, decline);
+      entry.coverageHours += dtHours;
+      days.set(dayKey, entry);
+    }
+    return [...days.values()];
+  }
+
+  function forecastConfidenceLabel(value) {
+    return { high: "高", medium: "中", low: "低" }[value] || "低";
+  }
+
+  /** Range deltas + robust daily burn forecast for the derive strip below the chart. */
   function renderDerived(data) {
     const nums = (key) =>
-      data.map((r) => Number(r[key])).filter((n) => Number.isFinite(n));
+      data.map((r) => finiteValue(r[key])).filter((n) => n != null);
     const amounts = nums("amount");
     const elec = nums("electricity");
     const setText = (id, text) => {
       const el = $(id);
       if (el) el.textContent = text;
     };
-    if (data.length < 2) {
-      setText("d-amount-delta", "—");
-      setText("d-elec-delta", "—");
-      setText("d-daily-avg", "—");
-      setText("d-days-left", "—");
-      return;
-    }
-    const first = data[0];
-    const lastRow = data[data.length - 1];
-    const spanMs = new Date(lastRow.ts) - new Date(first.ts);
-    const spanDays = spanMs / 86400000;
-
     const dAmount = amounts.length >= 2 ? amounts[amounts.length - 1] - amounts[0] : null;
-    const dElec = elec.length >= 2 ? elec[elec.length - 1] - elec[0] : null;
+    const usedElec = data.length >= 2 ? observedConsumption(data, "electricity").usage : null;
     setText("d-amount-delta", dAmount == null ? "—" : `${dAmount >= 0 ? "+" : ""}${dAmount.toFixed(2)} 元`);
-    setText("d-elec-delta", dElec == null ? "—" : `${dElec >= 0 ? "+" : ""}${dElec.toFixed(1)} kWh`);
+    setText("d-elec-delta", usedElec == null ? "—" : `${usedElec.toFixed(1)} kWh`);
 
-    let dailyAvg = null;
-    if (dElec != null && dElec < 0 && spanDays > 0.2) {
-      dailyAvg = -dElec / spanDays;
-    }
-    setText("d-daily-avg", dailyAvg == null ? "—" : `${dailyAvg.toFixed(2)} kWh`);
+    const rate = finiteValue(forecastData?.rate_kwh_per_day);
+    const daysLeft = finiteValue(forecastData?.days_left);
+    setText("d-daily-avg", rate != null && rate >= 0 ? `${rate.toFixed(2)} kWh` : "—");
 
-    const currentElec = elec.length ? elec[elec.length - 1] : null;
-    if (dailyAvg && dailyAvg > 0 && currentElec != null) {
-      setText("d-days-left", `${(currentElec / dailyAvg).toFixed(1)} 天`);
+    if (daysLeft != null && daysLeft >= 0) {
+      setText("d-days-left", `${daysLeft.toFixed(1)} 天`);
+      const low = finiteValue(forecastData?.days_range?.low);
+      const high = finiteValue(forecastData?.days_range?.high);
+      const confidence = forecastConfidenceLabel(forecastData?.confidence);
+      const depletion = forecastData?.depletion_ts ? new Date(forecastData.depletion_ts) : null;
+      const depletionText = depletion && !Number.isNaN(depletion.getTime())
+        ? depletion.toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" })
+        : null;
+      const rangeText = low != null && high != null
+        ? `${low.toFixed(1)}–${high.toFixed(1)} 天`
+        : null;
+      const backtestMae = finiteValue(forecastData?.backtest?.mae);
+      const backtestDays = finiteValue(forecastData?.backtest?.evaluated_days);
+      const backtestText = backtestMae != null && backtestDays != null && backtestDays >= 3
+        ? `回测 MAE ${backtestMae.toFixed(2)} · ${Math.round(backtestDays)}天`
+        : null;
+      setText(
+        "d-days-note",
+        [
+          `${confidence}置信度`,
+          depletionText ? `约 ${depletionText}` : null,
+          rangeText,
+          backtestText,
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      );
     } else {
       setText("d-days-left", "—");
+      setText("d-days-note", forecastData ? "日耗过低或有效历史不足，暂不预测" : "正在计算…");
     }
   }
 
@@ -971,6 +1170,21 @@
     if (panelTab === "samples") renderPanel();
   }
 
+  async function refreshAnalytics() {
+    try {
+      const { data } = await api("/api/analytics");
+      forecastData = data?.forecast || null;
+      balanceForecastData = data?.balance_forecast || null;
+      predictiveAlertDays = finiteValue(data?.predictive_alert_days) ?? predictiveAlertDays;
+    } catch (err) {
+      console.warn("analytics refresh failed", err);
+      forecastData = null;
+      balanceForecastData = null;
+    }
+    renderDerived(historyData);
+    setAlertPill(latestStatusSample, latestStatusThreshold);
+  }
+
   /** Slice of history currently shown in the main chart (brush window). */
   function windowedData() {
     if (!brushRange) return historyData;
@@ -978,8 +1192,159 @@
     return historyData.slice(from, to + 1);
   }
 
+  function renderAlternateChart(data) {
+    const ctx = $("chart");
+    if (!ctx) return;
+    if (chart) chart.destroy();
+
+    const lastRow = data[data.length - 1];
+    const sub = $("chart-sub");
+    const baseSubtitle = lastRow
+      ? `当前余额 ¥${fmtNum(lastRow.amount)}，剩余电量 ${fmtNum(lastRow.electricity)} kWh（${fmtTimeShort(lastRow.ts)}）`
+      : "暂无采样数据";
+
+    let type = "line";
+    let labels = data.map((r) => fmtTime(r.ts));
+    let values = [];
+    let label = "";
+    let axisTitle = "";
+    let unit = "";
+    let color = "#2f6fed";
+    let backgroundColor = "rgba(47,111,237,0.10)";
+    let range = {};
+    let beginAtZero = false;
+    let subtitle = baseSubtitle;
+
+    if (chartMode === "amount") {
+      values = data.map((r) => finiteValue(r.amount));
+      label = "账户余额";
+      axisTitle = "余额 · 元";
+      unit = " 元";
+      range = dualAxisRange(values, "mid");
+    } else if (chartMode === "electricity") {
+      values = data.map((r) => finiteValue(r.electricity));
+      label = "剩余电量";
+      axisTitle = "电量 · kWh";
+      unit = " kWh";
+      color = "#0f8a6b";
+      backgroundColor = "rgba(15,138,107,0.10)";
+      range = dualAxisRange(values, "mid");
+    } else {
+      type = "bar";
+      const isElectricity = chartMode === "daily-electricity";
+      const daily = dailyConsumptionSeries(
+        data,
+        isElectricity ? "electricity" : "amount",
+        isElectricity ? 0.02 : 0.01
+      );
+      labels = daily.map((item) => item.date.slice(5));
+      values = daily.map((item) => item.usage);
+      label = isElectricity ? "每日用电" : "每日花费";
+      axisTitle = isElectricity ? "每日用电 · kWh" : "每日花费 · 元";
+      unit = isElectricity ? " kWh" : " 元";
+      color = isElectricity ? "#0f8a6b" : "#2f6fed";
+      backgroundColor = isElectricity ? "rgba(15,138,107,0.55)" : "rgba(47,111,237,0.55)";
+      beginAtZero = true;
+      const covered = daily.reduce((sum, item) => sum + item.coverageHours, 0);
+      subtitle = daily.length
+        ? `${label}按有效相邻采样累计 · 覆盖 ${covered.toFixed(0)}h · 已忽略充值/长断点`
+        : "当前范围内有效采样不足，无法生成日统计";
+    }
+
+    if (sub) sub.textContent = subtitle;
+    chart = new Chart(ctx, {
+      type,
+      plugins: [chartEventOverlayPlugin],
+      data: {
+        labels,
+        datasets: [{
+          label,
+          data: values,
+          borderColor: color,
+          backgroundColor,
+          fill: type === "line",
+          tension: type === "line" ? 0.28 : 0,
+          pointRadius: type === "line" ? 0 : undefined,
+          pointHoverRadius: type === "line" ? 4 : undefined,
+          borderWidth: type === "line" ? 2.4 : 1.2,
+          borderRadius: type === "bar" ? 4 : undefined,
+          maxBarThickness: type === "bar" ? 44 : undefined,
+          unit,
+        }],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: { mode: "index", intersect: false },
+        scales: {
+          y: {
+            type: "linear",
+            beginAtZero,
+            min: range.min,
+            max: range.max,
+            title: {
+              display: true,
+              text: axisTitle,
+              color,
+              font: { family: "Outfit", size: 11, weight: "600" },
+            },
+            ticks: {
+              color,
+              maxTicksLimit: 6,
+              font: { family: "JetBrains Mono", size: 11 },
+              callback: (v) => Number(v).toFixed(1),
+            },
+            grid: { color: "rgba(26,29,35,0.06)" },
+            border: { display: false },
+          },
+          x: {
+            ticks: {
+              color: "#8b92a0",
+              maxTicksLimit: chartMode.startsWith("daily-") ? 12 : 7,
+              font: { family: "JetBrains Mono", size: 10 },
+            },
+            grid: { color: "rgba(26,29,35,0.05)" },
+            border: { display: false },
+          },
+        },
+        plugins: {
+          roominfoEventOverlay: {
+            events: type === "line" ? chartEventAnnotations(data) : [],
+          },
+          legend: {
+            labels: {
+              color: "#5a616e",
+              boxWidth: 12,
+              boxHeight: 8,
+              font: { family: "Outfit", size: 12 },
+            },
+          },
+          tooltip: {
+            backgroundColor: "#1a1d23",
+            titleFont: { family: "Outfit", size: 12 },
+            bodyFont: { family: "JetBrains Mono", size: 11 },
+            padding: 10,
+            cornerRadius: 8,
+            callbacks: {
+              label(item) {
+                const value = item.parsed.y;
+                return value == null || Number.isNaN(value)
+                  ? `${item.dataset.label}: —`
+                  : `${item.dataset.label}: ${Number(value).toFixed(2)}${item.dataset.unit || ""}`;
+              },
+            },
+          },
+        },
+      },
+    });
+  }
+
   function renderChart() {
     const data = windowedData();
+    if (chartMode !== "combined") {
+      renderAlternateChart(data);
+      return;
+    }
     const labels = data.map((r) => fmtTime(r.ts));
     const amounts = data.map((r) => r.amount);
     const elec = data.map((r) => r.electricity);
@@ -1000,6 +1365,7 @@
       if (chart) chart.destroy();
       chart = new Chart(ctx, {
         type: "line",
+        plugins: [chartEventOverlayPlugin],
         data: {
           labels,
           datasets: [
@@ -1105,6 +1471,9 @@
             },
           },
           plugins: {
+            roominfoEventOverlay: {
+              events: chartEventAnnotations(data),
+            },
             legend: {
               labels: {
                 color: "#5a616e",
@@ -1261,10 +1630,11 @@
     const { data } = await api("/api/events?limit=500");
     window.__roominfoEvents = data || [];
     mergeEvents(window.__roominfoEvents, lastAuthSnapshot, lastNovnc);
+    if (historyData.length) renderChart();
   }
 
   async function refreshAll() {
-    await Promise.all([refreshStatus(), refreshHistory(), refreshEvents()]);
+    await Promise.all([refreshStatus(), refreshHistory(), refreshEvents(), refreshAnalytics()]);
   }
 
   /* ── Actions: query / auth ────────────────────────── */
@@ -1395,6 +1765,8 @@
     set("set-recipients", (data.recipients || []).join("\n"));
     set("set-room-id", data.room_id || "");
     set("set-threshold", data.low_balance_threshold ?? 20);
+    set("set-predict-days", data.predictive_alert_days ?? 3);
+    set("set-predict-cooldown", data.predictive_alert_cooldown_hours ?? 24);
     set("set-interval", data.check_interval_minutes ?? 60);
     const hint = $("set-smtp-auth-hint");
     if (hint) {
@@ -1418,6 +1790,8 @@
       recipients: recipientsRaw,
       room_id: $("set-room-id")?.value?.trim() || "",
       low_balance_threshold: Number($("set-threshold")?.value || 20),
+      predictive_alert_days: Number($("set-predict-days")?.value || 0),
+      predictive_alert_cooldown_hours: Number($("set-predict-cooldown")?.value || 0),
       check_interval_minutes: Number($("set-interval")?.value || 60),
     };
   }
@@ -1502,8 +1876,19 @@
     });
   });
 
+  /* ── Chart mode chips ─────────────────────────────── */
+  document.querySelectorAll(".chip[data-chart-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".chip[data-chart-mode]").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      chartMode = btn.dataset.chartMode || "combined";
+      renderChart();
+    });
+  });
+
   refreshAll();
   setInterval(refreshStatus, 15000);
   setInterval(refreshHistory, 60000);
   setInterval(refreshEvents, 60000);
+  setInterval(refreshAnalytics, 300000);
 })();

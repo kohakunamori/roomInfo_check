@@ -17,6 +17,8 @@ from env import (
     check_interval_minutes as env_interval,
     data_file as env_data_file,
     low_balance_threshold as env_threshold,
+    predictive_alert_cooldown_hours as env_predictive_cooldown,
+    predictive_alert_days as env_predictive_days,
     session_alert_cooldown_hours as env_session_cooldown,
     smtp_from_addr as env_smtp_from,
     smtp_from_name as env_smtp_from_name,
@@ -38,6 +40,8 @@ _KEYS = {
     "smtp_use_ssl",
     "smtp_auth_code",
     "low_balance_threshold",
+    "predictive_alert_days",
+    "predictive_alert_cooldown_hours",
     "check_interval_minutes",
     "session_alert_cooldown_hours",
     # recipients managed alongside data.json
@@ -163,6 +167,26 @@ def get_raw() -> dict:
             "low_balance_threshold": float(
                 pick("low_balance_threshold", env_threshold if env_threshold is not None else 20.0)
             ),
+            "predictive_alert_days": max(
+                0.0,
+                float(
+                    pick(
+                        "predictive_alert_days",
+                        env_predictive_days if env_predictive_days is not None else 3.0,
+                    )
+                ),
+            ),
+            "predictive_alert_cooldown_hours": max(
+                0.0,
+                float(
+                    pick(
+                        "predictive_alert_cooldown_hours",
+                        env_predictive_cooldown
+                        if env_predictive_cooldown is not None
+                        else 24.0,
+                    )
+                ),
+            ),
             "check_interval_minutes": int(
                 pick("check_interval_minutes", env_interval if env_interval is not None else 60)
             ),
@@ -223,6 +247,19 @@ def update(payload: dict) -> dict:
             "",
         ):
             next_data["low_balance_threshold"] = float(payload["low_balance_threshold"])
+        if "predictive_alert_days" in payload and payload.get("predictive_alert_days") not in (
+            None,
+            "",
+        ):
+            next_data["predictive_alert_days"] = max(
+                0.0, float(payload["predictive_alert_days"])
+            )
+        if "predictive_alert_cooldown_hours" in payload and payload.get(
+            "predictive_alert_cooldown_hours"
+        ) not in (None, ""):
+            next_data["predictive_alert_cooldown_hours"] = max(
+                0.0, float(payload["predictive_alert_cooldown_hours"])
+            )
         if "check_interval_minutes" in payload and payload.get("check_interval_minutes") not in (
             None,
             "",
@@ -303,6 +340,14 @@ def threshold() -> float:
 
 def interval_minutes() -> int:
     return max(1, int(get_raw()["check_interval_minutes"]))
+
+
+def predictive_days() -> float:
+    return max(0.0, float(get_raw()["predictive_alert_days"]))
+
+
+def predictive_cooldown_hours() -> float:
+    return max(0.0, float(get_raw()["predictive_alert_cooldown_hours"]))
 
 
 def session_cooldown_hours() -> float:

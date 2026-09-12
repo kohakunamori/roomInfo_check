@@ -3,7 +3,7 @@
 [![docker](https://github.com/kohakunamori/roomInfo_check/actions/workflows/docker.yml/badge.svg)](https://github.com/kohakunamori/roomInfo_check/actions/workflows/docker.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-监控电子科技大学「云中成电」绑定寝室的剩余电费：Web 仪表盘 + 历史曲线 + 低余额邮件告警。  
+监控电子科技大学「云中成电」绑定寝室的剩余电费：Web 仪表盘 + 多模式历史图表 + 稳健趋势预测 + 提前/低余额邮件告警。
 **校园登录 / MFA 全程在网页完成**——部署后点「刷新登录」即可。
 
 ## 5 分钟部署

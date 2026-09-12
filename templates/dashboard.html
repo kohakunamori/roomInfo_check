@@ -114,7 +114,7 @@
           </span>
           <span id="pill-alert" class="pill pill-warn hidden">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 4a5 5 0 0 1 5 5v3l1.5 3h-13L7 12V9a5 5 0 0 1 5-5ZM10 18a2 2 0 0 0 4 0" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            低余额告警已触发
+            <span id="pill-alert-text">低余额告警已触发</span>
           </span>
         </div>
         <div class="topbar-actions">
@@ -210,11 +210,20 @@
                 <h2>余额与用电历史</h2>
                 <p id="chart-sub" class="card-sub">—</p>
               </div>
-              <div class="segmented" role="group" aria-label="时间范围">
-                <button type="button" data-hours="24" class="chip">24h</button>
-                <button type="button" data-hours="168" class="chip active">7d</button>
-                <button type="button" data-hours="720" class="chip">30d</button>
-                <button type="button" data-hours="0" class="chip">全部</button>
+              <div class="chart-controls">
+                <div class="segmented chart-modes" role="group" aria-label="图表类型">
+                  <button type="button" data-chart-mode="combined" class="chip active">综合</button>
+                  <button type="button" data-chart-mode="electricity" class="chip">电量</button>
+                  <button type="button" data-chart-mode="amount" class="chip">余额</button>
+                  <button type="button" data-chart-mode="daily-electricity" class="chip">日用电</button>
+                  <button type="button" data-chart-mode="daily-cost" class="chip">日花费</button>
+                </div>
+                <div class="segmented" role="group" aria-label="时间范围">
+                  <button type="button" data-hours="24" class="chip">24h</button>
+                  <button type="button" data-hours="168" class="chip active">7d</button>
+                  <button type="button" data-hours="720" class="chip">30d</button>
+                  <button type="button" data-hours="0" class="chip">全部</button>
+                </div>
               </div>
             </div>
             <div class="chart-wrap">
@@ -247,10 +256,10 @@
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.2 2" stroke-linecap="round" stroke-linejoin="round"/></svg>
                 </span>
                 <div><span class="derive-label">预计可用天数
-                  <span class="info-tip" tabindex="0" data-tip="按当前时间范围内的日均用电估算，仅供参考">
+                  <span class="info-tip" tabindex="0" data-tip="基于最近 45 天有效采样：剔除充值与长断点，按日聚合后用 MAD 抑制异常值，并对近期数据加权">
                     <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5v.5" stroke-linecap="round"/></svg>
                   </span>
-                </span><strong id="d-days-left" class="derive-value">—</strong></div>
+                </span><strong id="d-days-left" class="derive-value">—</strong><small id="d-days-note" class="derive-note">—</small></div>
               </div>
             </div>
           </section>
@@ -439,6 +448,20 @@
             <div class="field-row-inline">
               <input id="set-threshold" name="low_balance_threshold" type="number" min="0" step="0.1" />
               <span class="field-suffix">元</span>
+            </div>
+          </label>
+          <label class="field" for="set-predict-days">
+            <span class="field-label">趋势预警提前量 <small class="field-hint">0 = 关闭</small></span>
+            <div class="field-row-inline">
+              <input id="set-predict-days" name="predictive_alert_days" type="number" min="0" step="0.5" />
+              <span class="field-suffix">天</span>
+            </div>
+          </label>
+          <label class="field" for="set-predict-cooldown">
+            <span class="field-label">趋势预警冷却</span>
+            <div class="field-row-inline">
+              <input id="set-predict-cooldown" name="predictive_alert_cooldown_hours" type="number" min="0" step="1" />
+              <span class="field-suffix">小时</span>
             </div>
           </label>
           <label class="field" for="set-interval">
