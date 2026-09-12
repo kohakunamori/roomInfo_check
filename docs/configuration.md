@@ -24,7 +24,7 @@
 | `predictive_alert_days` | `PREDICTIVE_ALERT_DAYS` | 趋势预警提前量（天）；0 关闭，默认 3 |
 | `predictive_alert_cooldown_hours` | `PREDICTIVE_ALERT_COOLDOWN_HOURS` | 趋势预警邮件冷却（小时），默认 24 |
 | `check_interval_minutes` | `CHECK_INTERVAL_MINUTES` | 检查间隔（分钟，最小 1），保存后**热生效** |
-| `session_alert_cooldown_hours` | `SESSION_ALERT_COOLDOWN_HOURS` | 会话连续失败 grace + 后续邮件冷却（小时）；仅 API 可改，抽屉未暴露 |
+| `session_alert_cooldown_hours` | `SESSION_ALERT_COOLDOWN_HOURS` | 连续会话失败告警宽限及重复通知间隔（小时）；仅 API 可改，抽屉未暴露 |
 | `recipients` | —（收件人在 `data.json`） | 收件人列表，逗号/换行分隔；保存时同步写回 `data.json` |
 | `room_id` | — | 房间 ID；`settings.json` 优先于 `data.json` 首项 |
 
@@ -50,7 +50,7 @@
 | `SMTP_FROM_NAME` | `roominfo` | 发件显示名 |
 | `SMTP_USE_SSL` | `true` | SSL 直连（465 推荐）；`false` 走 587/STARTTLS 场景 |
 
-### 监控参数（阈值/间隔/冷却网页可覆盖）
+### 监控参数（阈值/间隔/会话失效告警容忍）
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
@@ -59,7 +59,10 @@
 | `LOW_BALANCE_THRESHOLD` | `20.0` | 余额 ≤ 该值（元）时发告警邮件 |
 | `PREDICTIVE_ALERT_DAYS` | `3.0` | 余额仍高于阈值，但预计在该天数内跌到阈值时提前告警；0 关闭 |
 | `PREDICTIVE_ALERT_COOLDOWN_HOURS` | `24.0` | 趋势预警邮件最小间隔，避免每次采样重复提醒 |
-| `SESSION_ALERT_COOLDOWN_HOURS` | `12.0` | 会话连续失败达到该时长后才首次通知，之后也至少间隔该时长；状态持久化到 data 目录 |
+| `SESSION_ALERT_COOLDOWN_HOURS` | `12.0` | 连续失败宽限期（小时）：首次会话失效邮件仅在连续失败达到该时长后发送；之后重复邮件仍至少间隔该时长 |
+
+会话检查失败会按原有定时任务继续重试，不会因为一次网络超时立即发送会话失效邮件。
+程序将连续失败起点和最近告警时间保存到 `data/session_failure_state.json`，容器重启不会重置宽限期；一次完整的余额查询成功后会清除该状态。该文件只含时间戳，不含 Cookie、密码或令牌。
 
 ### 历史 / Web
 
@@ -171,7 +174,7 @@ docker compose --profile auth up -d roominfo-auth
 | `email_sent` | monitor | 邮件发送成功（告警/会话失效/测试邮件共用） |
 | `email_failed` | monitor | 邮件发送失败/异常，或测试邮件无收件人、SMTP 授权码未配置 |
 | `email_test` | monitor | 测试邮件路径的事件类型（实际发送结果记为 `email_sent` / `email_failed`） |
-| `session_invalid` | monitor | 门户会话失效（含"冷却中""无收件人""已通知 n 人"等 note） |
+| `session_invalid` | monitor | 门户会话失败及通知状态（含"持续重试中""冷却中""无收件人""已通知 n 人"等 note） |
 | `settings_updated` | webapp | `PUT /api/settings` 保存成功（note 含阈值/收件人数/SMTP 概要，无密钥） |
 | `settings_failed` | webapp | 设置保存失败 |
 | `auth_start` | webapp | `POST /api/auth/start`（刷新登录）已请求 |

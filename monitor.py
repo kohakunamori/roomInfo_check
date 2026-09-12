@@ -94,6 +94,7 @@ class MonitorService:
             os.chmod(temporary, 0o600)
             os.replace(temporary, path)
         except OSError as exc:
+            # Retry-state persistence must never make a balance query fail.
             print(f"[{datetime.now()}] 会话重试状态保存失败: {exc}")
         finally:
             if temporary is not None and temporary.exists():
@@ -260,8 +261,12 @@ class MonitorService:
     def _query_once_unlocked(self, *, source="monitor", notify=True) -> dict:
         at = datetime.now().isoformat(timespec="seconds")
         thr = settings_store.threshold()
-        predictive_lead_days = settings_store.predictive_days()
-        predictive_cooldown_h = settings_store.predictive_cooldown_hours()
+        predictive_lead_days = getattr(
+            settings_store, "predictive_days", lambda: 0.0
+        )()
+        predictive_cooldown_h = getattr(
+            settings_store, "predictive_cooldown_hours", lambda: 24.0
+        )()
         predictive_allowed = (
             predictive_lead_days > 0
             and self.history.recent_event(
