@@ -1141,10 +1141,25 @@
       const backtestText = backtestMae != null && backtestDays != null && backtestDays >= 3
         ? `回测 MAE ${backtestMae.toFixed(2)} · ${Math.round(backtestDays)}天`
         : null;
+      const selectedWindow = finiteValue(forecastData?.selected_window_days);
+      const selectedCoverage = finiteValue(
+        forecastData?.window_selection?.selected_coverage_ratio
+      );
+      const selectedValidDays = finiteValue(
+        forecastData?.window_selection?.selected_valid_days
+      );
+      const windowText = selectedWindow != null
+        ? [
+            `动态 ${Math.round(selectedWindow)} 天`,
+            selectedValidDays != null ? `有效 ${Math.round(selectedValidDays)} 日` : null,
+            selectedCoverage != null ? `覆盖 ${Math.round(selectedCoverage * 100)}%` : null,
+          ].filter(Boolean).join(" · ")
+        : null;
       setText(
         "d-days-note",
         [
           `${confidence}置信度`,
+          windowText,
           depletionText ? `约 ${depletionText}` : null,
           rangeText,
           backtestText,

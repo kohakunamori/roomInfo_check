@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import getInfo
-from analytics import forecast_availability, predictive_alert_due
+from analytics import FORECAST_HISTORY_DAYS, forecast_availability, predictive_alert_due
 from emailSend import send_email
 from env import (
     auth_novnc_url,
@@ -368,7 +368,7 @@ class MonitorService:
                             and predictive_lead_days > 0
                         ):
                             recent_rows = self.history.history(
-                                hours=24 * 45,
+                                hours=24 * FORECAST_HISTORY_DAYS,
                                 limit=20000,
                             )
                             balance_forecast = forecast_availability(

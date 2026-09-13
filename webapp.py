@@ -20,7 +20,7 @@ from flask import (
     url_for,
 )
 
-from analytics import forecast_availability
+from analytics import FORECAST_HISTORY_DAYS, forecast_availability
 from auth_control import read_status as read_auth_status
 from auth_control import start_auth, stop_auth
 from env import (
@@ -171,9 +171,12 @@ def create_app() -> Flask:
     @require_auth
     def api_analytics():
         # Keep forecasting independent from the chart's currently selected range.
-        # A 45-day window is long enough to stabilize weekday/weekend variation
-        # while the recency weighting still reacts to recent behavior changes.
-        rows = monitor.history.history(hours=24 * 45, limit=20000)
+        # Fetch enough retained history for adaptive candidate-window scoring;
+        # forecast_availability() chooses the trustworthy range itself.
+        rows = monitor.history.history(
+            hours=24 * FORECAST_HISTORY_DAYS,
+            limit=20000,
+        )
         threshold = settings_store.threshold()
         predictive_days = settings_store.predictive_days()
         return jsonify(

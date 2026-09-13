@@ -14,6 +14,8 @@ from typing import Iterable
 
 
 SECONDS_PER_DAY = 86400.0
+DEFAULT_WINDOW_DAYS = (5, 7, 10, 14, 21, 30, 45, 60, 90)
+FORECAST_HISTORY_DAYS = max(DEFAULT_WINDOW_DAYS)
 
 
 def predictive_alert_due(forecast: dict | None, *, lead_days: float) -> bool:
@@ -248,17 +250,257 @@ def backtest_daily_usage(
     }
 
 
+def select_forecast_window(
+    rows: Iterable[dict],
+    *,
+    key: str = "electricity",
+    candidate_window_days: tuple[int, ...] = DEFAULT_WINDOW_DAYS,
+    candidate_half_lives: tuple[float, ...] = (2.0, 3.0, 5.0, 7.0, 10.0, 14.0),
+) -> tuple[list[dict], dict]:
+    """Select the most trustworthy recent calendar window.
+
+    A long history is not automatically a better history. Dorm usage can have
+    inactive periods, holidays, move-in boundaries, missing samples, or other
+    regime changes. Each candidate window is therefore scored on:
+
+    - trustworthy interval coverage and valid-day coverage,
+    - ignored sampling-gap ratio,
+    - walk-forward next-day MAE normalized to recent usage,
+    - divergence between the window estimate and the last five valid days,
+    - a small stability prior around ten days to avoid noisy window flapping.
+
+    The scoring is intentionally scale-free so it can be reused for electricity
+    and currency balance series.
+    """
+
+    rows = list(rows)
+    parsed_rows: list[tuple[datetime, dict]] = []
+    for row in rows:
+        ts = _parse_ts(row.get("ts"))
+        if ts is not None:
+            parsed_rows.append((ts, row))
+    parsed_rows.sort(key=lambda item: item[0])
+
+    if not parsed_rows:
+        return rows, {
+            "method": "adaptive_window_v1",
+            "selected_window_days": None,
+            "selected_half_life_days": None,
+            "history_span_days": 0.0,
+            "selection_reason": "no_timestamped_history",
+            "candidates": [],
+        }
+
+    latest_ts = parsed_rows[-1][0]
+    earliest_ts = parsed_rows[0][0]
+    history_span_days = max(
+        0.0, (latest_ts - earliest_ts).total_seconds() / SECONDS_PER_DAY
+    )
+    candidates: list[dict] = []
+    selected_rows_by_window: dict[int, list[dict]] = {}
+
+    for raw_window in candidate_window_days:
+        window_days = max(1, int(raw_window))
+        cutoff = latest_ts - timedelta(days=window_days)
+        subset = [row for ts, row in parsed_rows if ts >= cutoff]
+        selected_rows_by_window[window_days] = subset
+
+        days, diagnostics = daily_usage_series(subset, key=key)
+        backtest = backtest_daily_usage(
+            subset,
+            key=key,
+            candidate_half_lives=candidate_half_lives,
+        )
+        half_life = float(backtest.get("best_half_life_days") or 5.0)
+        rate, _ = _robust_daily_rate(days, half_life_days=half_life)
+
+        coverage_hours = float(diagnostics.get("coverage_hours") or 0.0)
+        coverage_ratio = min(1.0, coverage_hours / (window_days * 24.0))
+        valid_day_ratio = min(1.0, len(days) / float(window_days))
+        point_count = int(diagnostics.get("point_count") or 0)
+        ignored_gaps = int(diagnostics.get("ignored_gaps") or 0)
+        gap_ratio = min(1.0, ignored_gaps / max(1, point_count - 1))
+
+        recent_rates = [max(0.0, float(day["rate"])) for day in days[-5:]]
+        recent_median = median(recent_rates) if recent_rates else None
+        regime_gap = None
+        if rate is not None and recent_median is not None:
+            if rate < 0.05 and recent_median < 0.05:
+                regime_gap = 0.0
+            else:
+                regime_gap = abs(
+                    log(max(rate, 0.05) / max(recent_median, 0.05))
+                )
+
+        evaluated_days = int(backtest.get("evaluated_days") or 0)
+        mae = _float(backtest.get("mae"))
+        relative_mae = None
+        if mae is not None and recent_median is not None:
+            relative_mae = mae / max(1.0, recent_median)
+
+        # Normal candidates require enough actual observations and at least a
+        # few genuine walk-forward validations. Windows larger than the
+        # retained history naturally fail the coverage gate.
+        eligible = (
+            len(days) >= 5
+            and coverage_ratio >= 0.55
+            and valid_day_ratio >= 0.50
+            and evaluated_days >= 3
+            and relative_mae is not None
+            and regime_gap is not None
+        )
+
+        score = None
+        if relative_mae is not None and regime_gap is not None:
+            score = (
+                relative_mae
+                + 1.20 * (1.0 - coverage_ratio)
+                + 0.80 * (1.0 - valid_day_ratio)
+                + 0.80 * gap_ratio
+                + 0.50 * regime_gap
+                + 0.03 * abs(log(window_days / 10.0))
+                + (0.40 if evaluated_days < 3 else 0.0)
+            )
+
+        candidates.append(
+            {
+                "window_days": window_days,
+                "eligible": eligible,
+                "score": score,
+                "sample_count": len(subset),
+                "valid_days": len(days),
+                "coverage_hours": coverage_hours,
+                "coverage_ratio": coverage_ratio,
+                "valid_day_ratio": valid_day_ratio,
+                "gap_ratio": gap_ratio,
+                "ignored_gaps": ignored_gaps,
+                "rate_per_day": rate,
+                "recent_median_rate": recent_median,
+                "regime_gap": regime_gap,
+                "evaluated_days": evaluated_days,
+                "mae": mae,
+                "mape": backtest.get("mape"),
+                "relative_mae": relative_mae,
+                "selected_half_life_days": half_life,
+            }
+        )
+
+    eligible_candidates = [
+        candidate
+        for candidate in candidates
+        if candidate["eligible"] and candidate["score"] is not None
+    ]
+
+    selected = None
+    reason = None
+    if eligible_candidates:
+        minimum_score = min(float(candidate["score"]) for candidate in eligible_candidates)
+        # If candidates are essentially tied, prefer the one nearer the
+        # ten-day stability prior. A materially better shorter/longer window
+        # still wins outright.
+        tie_margin = max(0.015, minimum_score * 0.03)
+        near_best = [
+            candidate
+            for candidate in eligible_candidates
+            if float(candidate["score"]) <= minimum_score + tie_margin
+        ]
+        selected = min(
+            near_best,
+            key=lambda candidate: (
+                abs(log(float(candidate["window_days"]) / 10.0)),
+                float(candidate["score"]),
+                float(candidate["window_days"]),
+            ),
+        )
+        reason = "best_quality_score"
+    else:
+        # New/short histories do not have enough backtest targets yet. Pick the
+        # most complete minimally usable recent window instead of pretending a
+        # large incomplete horizon is trustworthy.
+        fallback_candidates = [
+            candidate
+            for candidate in candidates
+            if candidate["valid_days"] >= 3 and candidate["coverage_ratio"] >= 0.35
+        ]
+        if fallback_candidates:
+            selected = min(
+                fallback_candidates,
+                key=lambda candidate: (
+                    -float(candidate["coverage_ratio"]),
+                    -float(candidate["valid_day_ratio"]),
+                    abs(log(float(candidate["window_days"]) / 10.0)),
+                    float(candidate["window_days"]),
+                ),
+            )
+            reason = "insufficient_backtest_use_best_coverage"
+
+    if selected is None:
+        return rows, {
+            "method": "adaptive_window_v1",
+            "selected_window_days": None,
+            "selected_half_life_days": None,
+            "history_span_days": history_span_days,
+            "selection_reason": "insufficient_daily_history",
+            "candidates": candidates,
+        }
+
+    window_days = int(selected["window_days"])
+    selected_rows = selected_rows_by_window[window_days]
+    selected_points = [
+        _parse_ts(row.get("ts"))
+        for row in selected_rows
+        if _parse_ts(row.get("ts")) is not None
+    ]
+    return selected_rows, {
+        "method": "adaptive_window_v1",
+        "selected_window_days": window_days,
+        "selected_half_life_days": float(selected["selected_half_life_days"]),
+        "selected_score": selected["score"],
+        "selected_sample_count": selected["sample_count"],
+        "selected_valid_days": selected["valid_days"],
+        "selected_coverage_ratio": selected["coverage_ratio"],
+        "selected_valid_day_ratio": selected["valid_day_ratio"],
+        "selected_gap_ratio": selected["gap_ratio"],
+        "selected_regime_gap": selected["regime_gap"],
+        "selected_start_ts": min(selected_points).isoformat() if selected_points else None,
+        "selected_end_ts": max(selected_points).isoformat() if selected_points else None,
+        "history_span_days": history_span_days,
+        "selection_reason": reason,
+        "candidates": candidates,
+    }
+
+
 def forecast_availability(
     rows: Iterable[dict],
     *,
     key: str = "electricity",
     target_value: float = 0.0,
     candidate_half_lives: tuple[float, ...] = (2.0, 3.0, 5.0, 7.0, 10.0, 14.0),
+    candidate_window_days: tuple[int, ...] = DEFAULT_WINDOW_DAYS,
     auto_calibrate: bool = True,
+    adaptive_window: bool = True,
 ) -> dict:
     """Estimate remaining days from recent robust daily consumption."""
 
     rows = list(rows)
+    source_rows = rows
+    if adaptive_window:
+        rows, window_selection = select_forecast_window(
+            rows,
+            key=key,
+            candidate_window_days=candidate_window_days,
+            candidate_half_lives=candidate_half_lives,
+        )
+    else:
+        window_selection = {
+            "method": "fixed_input_window",
+            "selected_window_days": None,
+            "selected_half_life_days": None,
+            "history_span_days": None,
+            "selection_reason": "adaptive_window_disabled",
+            "candidates": [],
+        }
+
     days, diagnostics = daily_usage_series(rows, key=key)
     backtest = backtest_daily_usage(
         rows,
@@ -266,11 +508,14 @@ def forecast_availability(
         candidate_half_lives=candidate_half_lives,
     )
     half_life_days = 5.0
-    if auto_calibrate and backtest.get("best_half_life_days") is not None:
+    selected_half_life = window_selection.get("selected_half_life_days")
+    if auto_calibrate and selected_half_life is not None:
+        half_life_days = float(selected_half_life)
+    elif auto_calibrate and backtest.get("best_half_life_days") is not None:
         half_life_days = float(backtest["best_half_life_days"])
 
     points = []
-    for row in rows:
+    for row in source_rows:
         ts = _parse_ts(row.get("ts"))
         value = _float(row.get(key))
         if ts is not None and value is not None:
@@ -343,7 +588,7 @@ def forecast_availability(
             depletion_ts = latest_ts + timedelta(days=days_left)
 
     return {
-        "model": "robust_daily_v2_calibrated",
+        "model": "robust_daily_v3_adaptive",
         "rate_per_day": rate,
         "rate_kwh_per_day": rate,
         "days_left": days_left,
@@ -352,10 +597,17 @@ def forecast_availability(
         "confidence": confidence,
         "valid_days": valid_days,
         "target_value": target_value,
+        "selected_window_days": window_selection.get("selected_window_days"),
         "selected_half_life_days": half_life_days,
+        "window_selection": window_selection,
         "backtest": backtest,
         "latest_value": current,
         "latest_electricity": current,
         "latest_ts": latest_ts.isoformat() if latest_ts else None,
-        "diagnostics": {**diagnostics, **robust},
+        "diagnostics": {
+            **diagnostics,
+            **robust,
+            "input_point_count": len(source_rows),
+            "selected_point_count": len(rows),
+        },
     }
