@@ -38,6 +38,15 @@ import settings_store
 APP_VERSION = os.getenv("APP_VERSION", "v1.0.0")
 
 
+def _public_query_result(result: dict) -> dict:
+    """Return only stable status fields for the interactive query endpoint."""
+    return {
+        "ok": bool(result.get("ok")),
+        "at": result.get("at"),
+        "session_valid": result.get("session_valid"),
+    }
+
+
 def create_app() -> Flask:
     app = Flask(__name__, static_folder="static", template_folder="templates")
     app.secret_key = os.getenv("FLASK_SECRET_KEY") or secrets.token_hex(16)
@@ -66,7 +75,7 @@ def create_app() -> Flask:
                 return view(*args, **kwargs)
             if request.path.startswith("/api/"):
                 return jsonify({"success": False, "message": "unauthorized"}), 401
-            return redirect(url_for("login", next=request.path))
+            return redirect(url_for("login"))
 
         return wrapper
 
@@ -83,15 +92,7 @@ def create_app() -> Flask:
         token = (request.form.get("token") or "").strip()
         if _token_ok(token):
             session["token"] = token
-            dest = request.args.get("next") or url_for("dashboard")
-            if (
-                not dest.startswith("/")
-                or dest.startswith("//")
-                or "\\" in dest
-                or any(ord(char) < 32 or ord(char) == 127 for char in dest)
-            ):
-                dest = url_for("dashboard")
-            return redirect(dest)
+            return redirect(url_for("dashboard"))
         return (
             render_template(
                 "login.html",
@@ -212,7 +213,8 @@ def create_app() -> Flask:
     @require_auth
     def api_query():
         result = monitor.query_once(source="web", notify=True)
-        return jsonify({"success": bool(result.get("ok")), "data": result})
+        public = _public_query_result(result)
+        return jsonify({"success": public["ok"], "data": public})
 
     @app.get("/api/settings")
     @require_auth
