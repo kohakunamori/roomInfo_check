@@ -54,6 +54,7 @@ RUN apt-get update \
         libxrandr2 \
         libgbm1 \
         libasound2 \
+        libatomic1 \
         libpangocairo-1.0-0 \
         libpango-1.0-0 \
         libcups2 \
