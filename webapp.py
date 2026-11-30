@@ -84,6 +84,13 @@ def create_app() -> Flask:
         if _token_ok(token):
             session["token"] = token
             dest = request.args.get("next") or url_for("dashboard")
+            if (
+                not dest.startswith("/")
+                or dest.startswith("//")
+                or "\\" in dest
+                or any(ord(char) < 32 or ord(char) == 127 for char in dest)
+            ):
+                dest = url_for("dashboard")
             return redirect(dest)
         return (
             render_template(
@@ -236,9 +243,9 @@ def create_app() -> Flask:
             return jsonify({"success": True, "data": data})
         except Exception as exc:
             monitor.history.add_event(
-                "settings_failed", note=f"{type(exc).__name__}: {exc}"
+                "settings_failed", note=type(exc).__name__
             )
-            return jsonify({"success": False, "message": str(exc)}), 400
+            return jsonify({"success": False, "message": "Invalid settings"}), 400
 
     @app.post("/api/settings/test-email")
     @require_auth
